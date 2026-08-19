@@ -13,7 +13,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    maia_variant: str = "maia3-23m"
+    maia_variant: str = "maia3-79m"
     maia_device: str = "auto"
     maia_elo: int = 2000
     maia_batch_size: int = 256

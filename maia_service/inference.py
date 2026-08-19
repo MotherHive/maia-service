@@ -283,8 +283,14 @@ def move_probabilities_many(
     out: dict[str, dict[str, float]] = {}
     disk = get_disk_cache("maia.db", "probs")
 
+    # The device is deliberately NOT part of the disk key. It is a placement
+    # choice, not a semantic one: the same checkpoint at the same Elo answers a
+    # position the same way wherever it runs, so keying on it forked the store
+    # into per-device copies that could never hit each other. Worse, "auto" and
+    # the device it resolves to are the same run under two names, so flipping
+    # the setting orphaned every row already on disk.
     def disk_key(fen: str) -> str:
-        return f"{variant}:{device_setting}:{elo}:{_fen_key(fen)}"
+        return f"{variant}:{elo}:{_fen_key(fen)}"
 
     with _prob_cache_lock:
         misses = []
@@ -482,9 +488,11 @@ def value_evals_many(
         self_elo, oppo_elo = by_fen[fen]
         return (_fen_key(fen), self_elo, oppo_elo, variant, device_setting)
 
+    # Device excluded from the disk key for the same reason as the policy cache
+    # above: it is placement, not meaning.
     def disk_key(fen: str) -> str:
         self_elo, oppo_elo = by_fen[fen]
-        return f"{variant}:{device_setting}:{self_elo}:{oppo_elo}:{_fen_key(fen)}"
+        return f"{variant}:{self_elo}:{oppo_elo}:{_fen_key(fen)}"
 
     with _value_cache_lock:
         misses = []

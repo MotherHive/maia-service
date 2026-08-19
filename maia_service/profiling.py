@@ -114,18 +114,3 @@ def span(name: str, items: int = 0):
         yield
     finally:
         profiler.record(name, time.perf_counter() - started, items)
-
-
-def format_summary(summary: dict) -> str:
-    """One-line-per-phase text block for logging."""
-    lines = [f"[profile] wall={summary['wall_seconds']:.3f}s"]
-    for name, phase in summary["phases"].items():
-        per_item = (
-            f"{phase['ms_per_item']:.2f} ms/item" if phase["ms_per_item"] is not None else ""
-        )
-        lines.append(
-            f"  {name:<16} {phase['seconds']:>8.3f}s "
-            f"{(phase['pct_wall'] or 0.0):>5.1f}%  "
-            f"calls={phase['calls']:<4} items={phase['items']:<6} {per_item}"
-        )
-    return "\n".join(lines)
