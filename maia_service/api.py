@@ -19,6 +19,11 @@ class PolicyPosition(BaseModel):
     model_config = ConfigDict(extra="forbid")
     fen: str
     rating: int = Field(ge=0, le=4000)
+    # Maia conditions on both players' ratings, for the policy head as well as
+    # the value head. Optional so a caller with no opponent in mind (a single
+    # position lookup, a research sweep) keeps the old meaning: opponent equals
+    # self.
+    opponent_rating: int | None = Field(default=None, ge=0, le=4000)
 
 
 class PolicyBatchRequest(BaseModel):
@@ -32,6 +37,11 @@ class PolicyBatchRequest(BaseModel):
 class PolicyPositionResult(BaseModel):
     fen: str
     probabilities: dict[str, float]
+    # The value head from the same forward pass, White POV. Null for a decided
+    # position, where the value head does not apply and the caller supplies the
+    # verdict instead.
+    score: float | None = None
+    cp: int | None = None
 
 
 class PolicyBatchResponse(BaseModel):
@@ -136,14 +146,21 @@ def create_app() -> FastAPI:
     )
     def policies(request: PolicyBatchRequest, response: Response) -> PolicyBatchResponse:
         started = perf_counter()
-        buckets: dict[int, list[str]] = {}
+        # Bucket on the rating pair, not the mover's rating alone: each pair is
+        # a different conditioning and so a different forward pass.
+        buckets: dict[tuple[int, int | None], list[str]] = {}
         for position in request.positions:
-            buckets.setdefault(position.rating, []).append(position.fen)
+            buckets.setdefault(
+                (position.rating, position.opponent_rating), []
+            ).append(position.fen)
         results: dict[str, dict[str, float]] = {}
-        for rating, fens in buckets.items():
-            results.update(
-                inference.move_probabilities_many(fens, rating, request.variant)
+        values: dict[str, tuple[float, int]] = {}
+        for (rating, oppo_rating), fens in buckets.items():
+            policies, evals = inference.policy_and_value_many(
+                fens, rating, request.variant, oppo_rating=oppo_rating
             )
+            results.update(policies)
+            values.update(evals)
         response.headers["Server-Timing"] = (
             f"maia;dur={(perf_counter() - started) * 1000.0:.3f}"
         )
@@ -154,6 +171,8 @@ def create_app() -> FastAPI:
                 PolicyPositionResult(
                     fen=position.fen,
                     probabilities=results.get(position.fen, {}),
+                    score=values.get(position.fen, (None, None))[0],
+                    cp=values.get(position.fen, (None, None))[1],
                 )
                 for position in request.positions
             ]
