@@ -42,6 +42,12 @@ class PolicyPositionResult(BaseModel):
     # verdict instead.
     score: float | None = None
     cp: int | None = None
+    # Draw mass from the same WDL softmax, side-independent. Carried because
+    # score and cp are the same axis (cp == (2*score - 1) * 1000), so the pair
+    # cannot distinguish "either side might win" from "nobody wins this" -- both
+    # sit at score 0.5. With draw, the full W/D/L is recoverable downstream:
+    # win = score - draw/2, loss = 1 - score - draw/2.
+    draw: float | None = None
 
 
 class PolicyBatchResponse(BaseModel):
@@ -67,6 +73,8 @@ class ValuePositionResult(BaseModel):
     fen: str
     score: float
     cp: int
+    # See PolicyPositionResult.draw.
+    draw: float | None = None
 
 
 class ValueBatchResponse(BaseModel):
@@ -154,7 +162,7 @@ def create_app() -> FastAPI:
                 (position.rating, position.opponent_rating), []
             ).append(position.fen)
         results: dict[str, dict[str, float]] = {}
-        values: dict[str, tuple[float, int]] = {}
+        values: dict[str, tuple[float, int, float]] = {}
         for (rating, oppo_rating), fens in buckets.items():
             policies, evals = inference.policy_and_value_many(
                 fens, rating, request.variant, oppo_rating=oppo_rating
@@ -171,8 +179,9 @@ def create_app() -> FastAPI:
                 PolicyPositionResult(
                     fen=position.fen,
                     probabilities=results.get(position.fen, {}),
-                    score=values.get(position.fen, (None, None))[0],
-                    cp=values.get(position.fen, (None, None))[1],
+                    score=values.get(position.fen, (None, None, None))[0],
+                    cp=values.get(position.fen, (None, None, None))[1],
+                    draw=values.get(position.fen, (None, None, None))[2],
                 )
                 for position in request.positions
             ]
@@ -199,8 +208,9 @@ def create_app() -> FastAPI:
             positions=[
                 ValuePositionResult(
                     fen=position.fen,
-                    score=results.get(position.fen, (0.5, 0))[0],
-                    cp=results.get(position.fen, (0.5, 0))[1],
+                    score=results.get(position.fen, (0.5, 0, 1.0))[0],
+                    cp=results.get(position.fen, (0.5, 0, 1.0))[1],
+                    draw=results.get(position.fen, (0.5, 0, 1.0))[2],
                 )
                 for position in request.positions
             ]

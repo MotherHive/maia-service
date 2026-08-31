@@ -80,6 +80,25 @@ def _disk_key(fen: str, self_elo: int, oppo_elo: int, variant: str) -> str:
     return f"{variant}:{self_elo}:{oppo_elo}:{_fen_key(fen)}"
 
 
+# Bumped when the stored value payload changes shape. v2 added the draw mass.
+#
+# Only the value store is versioned. Rows written before the bump hold a real
+# forward pass but no draw, and there is no way to recover one from a score --
+# they would otherwise be served forever, leaving sharpness permanently
+# unavailable for exactly the positions a user has already looked at. Bumping
+# makes them unreachable instead of deleting them: no destructive migration on
+# a cache someone may have spent hours filling, and the rows age out.
+#
+# The policy store is deliberately NOT versioned. Move distributions are
+# unchanged by this, and they are the expensive half.
+_VALUE_FORMAT = "v2"
+
+
+def _value_disk_key(fen: str, self_elo: int, oppo_elo: int, variant: str) -> str:
+    """Disk cache key for a value row, namespaced by payload format."""
+    return f"{_VALUE_FORMAT}:{_disk_key(fen, self_elo, oppo_elo, variant)}"
+
+
 def _conditioning(
     variant: str | None, rating: int | None, oppo_rating: int | None
 ) -> tuple[str, int, int]:
@@ -137,21 +156,29 @@ _infer_lock = threading.Lock()
 
 _CACHE_MAXSIZE = 8192
 _prob_cache: _LruCache[dict[str, float]] = _LruCache(_CACHE_MAXSIZE)
-_value_cache: _LruCache[tuple[float, int]] = _LruCache(_CACHE_MAXSIZE)
+_value_cache: _LruCache[tuple[float, int, float | None]] = _LruCache(_CACHE_MAXSIZE)
 
 # Coalesce concurrent misses so two threads never run the same forward pass; the
 # second waits on the first's result. Keyed by the relevant cache key.
 _prob_flight: SingleFlight[_CacheKey, dict[str, float]] = SingleFlight()
-_value_flight: SingleFlight[_CacheKey, tuple[float, int]] = SingleFlight()
+_value_flight: SingleFlight[_CacheKey, tuple[float, int, float]] = SingleFlight()
 
 
-def _white_pov_value(value_logits, board) -> tuple[float, int]:
-    """WDL logits -> White-POV ``(score, cp)``.
+def _white_pov_value(value_logits, board) -> tuple[float, int, float]:
+    """WDL logits -> White-POV ``(score, cp, draw)``.
 
     The value head emits ``[loss, draw, win]`` from the side-to-move's
     perspective. ``score`` is expected game score in ``[0, 1]``
     (``win + draw/2``); ``cp`` is the win-loss margin in permille (maia3's
     ``cp_from_wdl`` convention). Both flip when Black is to move.
+
+    ``draw`` is carried alongside because ``score`` and ``cp`` do not span the
+    head's output: ``win + draw + loss == 1`` and ``score == win + draw/2``
+    together give ``cp/1000 == win - loss == 2*score - 1``, so ``cp`` is a
+    restatement of ``score`` and the pair is one equation in three unknowns.
+    Draw mass is the missing coordinate, and the only one that separates "either
+    player might win" from "nobody is winning this" -- the two look identical at
+    ``score == 0.5``. It needs no flip: both players draw the same game.
 
     One copy, because both heads' callers need it: the value path asks for it
     directly, and the policy path gets the same logits free from its own
@@ -164,8 +191,8 @@ def _white_pov_value(value_logits, board) -> tuple[float, int]:
     stm_score = win + 0.5 * draw
     stm_cp = round((win - loss) * 1000)
     if board.turn == chess.WHITE:
-        return (stm_score, int(stm_cp))
-    return (1.0 - stm_score, int(-stm_cp))
+        return (stm_score, int(stm_cp), float(draw))
+    return (1.0 - stm_score, int(-stm_cp), float(draw))
 
 
 # --------------------------------------------------------------------------- #
@@ -289,21 +316,36 @@ def _policy_memo(
 
 def _value_memo(
     variant: str, elos: Callable[[str], tuple[int, int]], device: str
-) -> _Memo[tuple[float, int]]:
+) -> _Memo[tuple[float, int, float]]:
     """Value memo whose keys read a per-FEN ``(self_elo, oppo_elo)`` from ``elos``."""
     return _Memo(
         _value_cache,
         get_disk_cache("maia.db", "values"),
         cache_key=lambda fen: _cache_key(fen, *elos(fen), variant, device),
-        disk_key=lambda fen: _disk_key(fen, *elos(fen), variant),
+        disk_key=lambda fen: _value_disk_key(fen, *elos(fen), variant),
         decode=_decode_value,
         encode=json.dumps,
     )
 
 
-def _decode_value(raw: str) -> tuple[float, int]:
-    score, cp = json.loads(raw)
-    return (float(score), int(cp))
+def _decode_value(raw: str) -> tuple[float, int, float | None]:
+    """Decode a cached value, tolerating entries written before draw was stored.
+
+    Rows are namespaced by ``_VALUE_FORMAT``, so a two-element payload should no
+    longer be reachable from disk -- but the RAM cache and any in-flight caller
+    can still hold one across a reload, and it costs nothing to read it. Such an
+    entry keeps its score (a real forward pass produced it) and reports ``None``
+    for draw rather than a reconstruction: a score alone fixes only
+    ``win - loss``, so every draw mass consistent with it is admissible and the
+    widest puts one of win/loss at exactly zero. Callers that need the draw
+    treat ``None`` as "not measured" and say nothing.
+    """
+    decoded = json.loads(raw)
+    if len(decoded) == 2:
+        score, cp = decoded
+        return (float(score), int(cp), None)
+    score, cp, draw = decoded
+    return (float(score), int(cp), None if draw is None else float(draw))
 
 
 def _group_by_cache_key(
@@ -366,7 +408,7 @@ def _prob_fallback(key: _CacheKey) -> dict[str, float]:
     return {} if cached is None else cached
 
 
-def _value_fallback(key: _CacheKey) -> tuple[float, int]:
+def _value_fallback(key: _CacheKey) -> tuple[float, int, float]:
     cached = _value_cache.get(key)
     if cached is None:
         raise KeyError(key)
@@ -636,7 +678,7 @@ def _policy_pass(
     oppo_elo: int,
     variant: str,
     device: str,
-) -> tuple[dict[str, dict[str, float]], dict[str, tuple[float, int]]]:
+) -> tuple[dict[str, dict[str, float]], dict[str, tuple[float, int, float]]]:
     """Forward pass for uncached positions -> ``(distributions, white_pov_values)``.
 
     The value head comes back on the same pass, at no extra cost, so it is
@@ -782,7 +824,7 @@ def policy_and_value_many(
     variant: str | None = None,
     board_by_fen: dict[str, "object"] | None = None,
     oppo_rating: int | None = None,
-) -> tuple[dict[str, dict[str, float]], dict[str, tuple[float, int]]]:
+) -> tuple[dict[str, dict[str, float]], dict[str, tuple[float, int, float]]]:
     """Both heads for many positions, keyed by FEN: ``(policies, values)``.
 
     One forward pass answers both. ``move_probabilities_many`` files the value it
@@ -809,7 +851,7 @@ def value_evals_many(
     items: list[tuple[str, int, int]],
     variant: str | None = None,
     board_by_fen: dict[str, "object"] | None = None,
-) -> dict[str, tuple[float, int]]:
+) -> dict[str, tuple[float, int, float]]:
     """Maia value-head evals for many positions, keyed by FEN.
 
     Each item is ``(fen, self_elo, oppo_elo)``. ``board_by_fen`` lets the scorer,
@@ -841,7 +883,7 @@ def value_evals_many(
 
     memo = _value_memo(variant, elos_by_fen.__getitem__, device)
 
-    out: dict[str, tuple[float, int]] = {}
+    out: dict[str, tuple[float, int, float]] = {}
     misses = memo.take_cached(list(elos_by_fen), out)
     misses = memo.take_from_disk(misses, out)
     if not misses:
