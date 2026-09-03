@@ -39,7 +39,7 @@ V = TypeVar("V")
 # Both caches key on (fen_key, self_elo, oppo_elo, variant, device). Maia
 # conditions on the pair of ratings, and it does so for the policy head as well
 # as the value head, so neither may be keyed on the mover's rating alone.
-_CacheKey = tuple[str, int, int, str, str]
+_CacheKey = tuple[str, int, int, str, str, str]
 
 
 def _fen_key(fen: str) -> str:
@@ -57,7 +57,14 @@ def _cache_key(
     fen: str, self_elo: int, oppo_elo: int, variant: str, device: str
 ) -> _CacheKey:
     """RAM cache key for one position under one conditioning."""
-    return (_fen_key(fen), self_elo, oppo_elo, variant, device)
+    return (
+        _fen_key(fen),
+        self_elo,
+        oppo_elo,
+        variant,
+        device,
+        settings.maia_source_revision,
+    )
 
 
 def _disk_key(fen: str, self_elo: int, oppo_elo: int, variant: str) -> str:
@@ -77,7 +84,12 @@ def _disk_key(fen: str, self_elo: int, oppo_elo: int, variant: str) -> str:
     simply age out; do not try to migrate them, since there is no way to know
     what opponent rating they were computed against.
     """
-    return f"{variant}:{self_elo}:{oppo_elo}:{_fen_key(fen)}"
+    legacy = f"{variant}:{self_elo}:{oppo_elo}:{_fen_key(fen)}"
+    revision = settings.maia_source_revision.strip()
+    # Preserve the existing development cache. Published deployments name an
+    # immutable source revision, which prevents a changed checkpoint under the
+    # same variant label from inheriting stale rows.
+    return legacy if not revision or revision == "development" else f"{revision}:{legacy}"
 
 
 # Bumped when the stored value payload changes shape. v2 added the draw mass.
@@ -218,6 +230,7 @@ class _Memo(Generic[V]):
         disk_key: Callable[[str], str],
         decode: Callable[[str], V],
         encode: Callable[[V], str],
+        max_disk_entries: int,
     ) -> None:
         self._ram = ram
         self._disk = disk
@@ -225,6 +238,7 @@ class _Memo(Generic[V]):
         self._disk_key = disk_key
         self._decode = decode
         self._encode = encode
+        self._max_disk_entries = max(0, max_disk_entries)
 
     def take_cached(self, fens: list[str], out: dict[str, V]) -> list[str]:
         """Move RAM hits for ``fens`` into ``out``; return the FENs that missed."""
@@ -274,6 +288,8 @@ class _Memo(Generic[V]):
                     for fen, value in fresh.items()
                 ]
             )
+            if self._max_disk_entries:
+                self._disk.trim(self._max_disk_entries)
 
     def split_claimed(
         self,
@@ -311,6 +327,7 @@ def _policy_memo(
         disk_key=lambda fen: _disk_key(fen, elo, oppo_elo, variant),
         decode=json.loads,
         encode=json.dumps,
+        max_disk_entries=settings.policy_disk_cache_entries,
     )
 
 
@@ -325,6 +342,7 @@ def _value_memo(
         disk_key=lambda fen: _value_disk_key(fen, *elos(fen), variant),
         decode=_decode_value,
         encode=json.dumps,
+        max_disk_entries=settings.value_disk_cache_entries,
     )
 
 

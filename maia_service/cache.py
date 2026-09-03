@@ -34,6 +34,7 @@ class DiskCache:
 
     def __init__(self, path: Path, table: str) -> None:
         self._lock = threading.Lock()
+        self._writes_since_trim = 0
         # Quote the identifier so reserved words (e.g. "values") are legal table
         # names. All statements below interpolate self._table, so quoting here
         # covers create/select/insert uniformly. Names are hardcoded, not user
@@ -87,6 +88,34 @@ class DiskCache:
                 f"INSERT OR REPLACE INTO {self._table} (k, v) VALUES (?, ?)", items
             )
             self._conn.commit()
+            self._writes_since_trim += len(items)
+
+    def trim(self, max_entries: int, *, force: bool = False) -> int:
+        """Periodically bound a cache table by oldest-write order.
+
+        Maia stores millions of rows, so counting the whole table after every
+        inference batch would add avoidable latency to the response path.  The
+        normal call checks once per 10,000 writes; ``force`` is available for
+        maintenance and deterministic tests.
+        """
+        limit = max(0, max_entries)
+        with self._lock:
+            if not force and self._writes_since_trim < 10_000:
+                return 0
+            self._writes_since_trim = 0
+            count = self._conn.execute(
+                f"SELECT COUNT(*) FROM {self._table}"
+            ).fetchone()[0]
+            excess = count - limit
+            if excess <= 0:
+                return 0
+            self._conn.execute(
+                f"DELETE FROM {self._table} WHERE rowid IN ("
+                f"SELECT rowid FROM {self._table} ORDER BY rowid LIMIT ?)",
+                (excess,),
+            )
+            self._conn.commit()
+            return excess
 
     def close(self) -> None:
         with self._lock:

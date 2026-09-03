@@ -25,6 +25,11 @@ class Settings(BaseSettings):
 
     persist_cache: bool = True
     cache_dir: str = str(PROJECT_ROOT / ".cache")
+    # Bounds are deliberately above the current production-shaped working set;
+    # they stop indefinite growth without turning today's multi-million-row cache
+    # into a destructive migration on the first write.
+    policy_disk_cache_entries: int = 3_000_000
+    value_disk_cache_entries: int = 8_000_000
 
 
 settings = Settings()

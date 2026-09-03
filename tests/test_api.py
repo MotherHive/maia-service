@@ -25,7 +25,7 @@ def test_policy_endpoint_preserves_order_and_batches_by_rating(monkeypatch) -> N
         }
 
     def fake_value(items, variant=None, board_by_fen=None):
-        return {fen: (0.55, 40) for fen, _self, _oppo in items}
+        return {fen: (0.55, 40, 0.3) for fen, _self, _oppo in items}
 
     monkeypatch.setattr(api.inference, "move_probabilities_many", fake_policy)
     monkeypatch.setattr(api.inference, "value_evals_many", fake_value)
@@ -48,8 +48,20 @@ def test_policy_endpoint_preserves_order_and_batches_by_rating(monkeypatch) -> N
         ([AFTER_E4], 2200, "maia3-23m", None),
     ]
     assert result.model_dump()["positions"] == [
-        {"fen": START, "probabilities": {"e2e4": 1.0}, "score": 0.55, "cp": 40},
-        {"fen": AFTER_E4, "probabilities": {"e7e5": 1.0}, "score": 0.55, "cp": 40},
+        {
+            "fen": START,
+            "probabilities": {"e2e4": 1.0},
+            "score": 0.55,
+            "cp": 40,
+            "draw": 0.3,
+        },
+        {
+            "fen": AFTER_E4,
+            "probabilities": {"e7e5": 1.0},
+            "score": 0.55,
+            "cp": 40,
+            "draw": 0.3,
+        },
     ]
 
 
@@ -94,7 +106,7 @@ def test_policy_endpoint_holds_decided_positions_out_of_the_value_call(monkeypat
 
     def fake_value(items, variant=None, board_by_fen=None):
         seen.extend(fen for fen, _self, _oppo in items)
-        return {fen: (0.5, 0) for fen, _self, _oppo in items}
+        return {fen: (0.5, 0, 0.8) for fen, _self, _oppo in items}
 
     monkeypatch.setattr(api.inference, "move_probabilities_many", fake_policy)
     monkeypatch.setattr(api.inference, "value_evals_many", fake_value)
@@ -110,14 +122,20 @@ def test_policy_endpoint_holds_decided_positions_out_of_the_value_call(monkeypat
     )
     assert seen == [START]
     decided = result.model_dump()["positions"][1]
-    assert decided == {"fen": AFTER_E4, "probabilities": {}, "score": None, "cp": None}
+    assert decided == {
+        "fen": AFTER_E4,
+        "probabilities": {},
+        "score": None,
+        "cp": None,
+        "draw": None,
+    }
 
 
 def test_value_endpoint_returns_wire_contract(monkeypatch) -> None:
     def fake(items, variant):
         assert items == [(START, 1800, 2000)]
         assert variant == "maia3-5m"
-        return {START: (0.625, 250)}
+        return {START: (0.625, 250, 0.2)}
 
     monkeypatch.setattr(api.inference, "value_evals_many", fake)
     result = _endpoint(api.create_app(), "/v1/values")(
@@ -134,7 +152,7 @@ def test_value_endpoint_returns_wire_contract(monkeypatch) -> None:
         Response(),
     )
     assert result.model_dump() == {
-        "positions": [{"fen": START, "score": 0.625, "cp": 250}]
+        "positions": [{"fen": START, "score": 0.625, "cp": 250, "draw": 0.2}]
     }
 
 
